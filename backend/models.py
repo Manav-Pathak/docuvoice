@@ -63,6 +63,12 @@ class ProcessedDocument(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class AddressLineLayout(BaseModel):
+    max_length: int | None = None
+    width: float | None = None
+    comb: bool = False
+
+
 class FormFieldDefinition(BaseModel):
     key: str
     label: str
@@ -75,6 +81,7 @@ class FormFieldDefinition(BaseModel):
     options: list[str] = Field(default_factory=list)
     read_only: bool = False
     max_length: int | None = None
+    address_line_layout: AddressLineLayout | None = None
     coordinates: dict[str, float] | None = None
 
 
@@ -93,6 +100,9 @@ class FormValue(BaseModel):
     source_document_name: str | None = None
     confidence: float | None = None
     options: list[FieldOption] = Field(default_factory=list)
+    selected_option_value: str | None = None
+    user_edited: bool = False
+    mapping_note: str | None = None
     updated_at: datetime = Field(default_factory=utc_now)
 
 

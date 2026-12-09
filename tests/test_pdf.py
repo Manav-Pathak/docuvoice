@@ -52,6 +52,31 @@ def test_explicit_second_line_is_preserved_and_short_address_has_no_duplicate():
     assert fields["insured_address_line_2"]["/V"] == "Near station"
 
 
+def test_three_line_address_uses_actual_plain_text_widths_without_character_limits():
+    names = ["AddressLine1", "AddressLine2", "AddressLine3"]
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for index, (name, width) in enumerate(zip(names, [34, 61, 52], strict=True)):
+            widget = pymupdf.Widget()
+            widget.field_name = name
+            widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            widget.rect = pymupdf.Rect(20, 20 + index * 20, 20 + width, 36 + index * 20)
+            page.add_widget(widget)
+        content = document.tobytes()
+
+    service = PDFGenerationService()
+    schema = service.inspect_acroform(content, "Three address lines.pdf").schema
+    assert [field.address_line_layout.width for field in schema.fields] == [31, 58, 49]
+    parts = ["ABCDEFGHIJ", "ABCDEFGHIJKLMNOPQR", "ABCDEFGHIJKLMNOP"]
+    form = FormState(
+        schema_id=schema.id,
+        title=schema.title,
+        fields={schema.fields[0].key: FormValue(value=" ".join(parts))},
+    )
+    fields = PdfReader(BytesIO(service.fill_acroform(content, schema, form))).get_fields()
+    assert [fields[name]["/V"] for name in names] == parts
+
+
 @pytest.mark.parametrize("values", [
     {"insured_address_line_1": "A" * 69},
     {"insured_vehicle_number": "MH02BH071234"},
@@ -59,5 +84,6 @@ def test_explicit_second_line_is_preserved_and_short_address_has_no_duplicate():
 ])
 def test_overflow_is_reported_instead_of_exporting_clipped_text(values):
     service, content, schema, form = claim_form(values)
-    with pytest.raises(AcroFormError, match="exceeds"):
+    with pytest.raises(AcroFormError, match="exceeds") as error:
         service.fill_acroform(content, schema, form)
+    assert error.value.field_key == next(iter(values))

@@ -12,8 +12,12 @@ The default workflow does not need Gemini, a CDN, a hosted database, embeddings,
 4. Upload a fillable AcroForm PDF. Its field names, tooltips, types, choices, and required flags are inspected locally with pypdf.
 5. Map only non-conflicting identity values into semantically matching form fields.
 6. Review required fields, PAN format, Aadhaar Verhoeff checksum, dates, and cross-document name/value consistency.
-7. Correct fields with typed commands or cached Faster-Whisper speech recognition.
-8. Hear local operating-system speech responses and preview/download the completed original PDF layout.
+7. Type directly into the form fields or use optional Gemini Live voice for conversational corrections through backend-owned form tools.
+8. Preview/download the completed original PDF inside the app. Export errors appear inline beside the preview button.
+
+The interface has two pages: documents first, then form upload and the scrollable
+review fields. Documents advance to page two after processing; the back button
+keeps the current session. The voice button stays fixed at the right edge.
 
 The **Use fabricated demo identity** action exercises the full mapping, validation, correction, and PDF pipeline without a real document or OCR model.
 
@@ -46,6 +50,46 @@ motor forms. Actual hospitalization days and ambulance reimbursement require
 explicit source labels; an estimate does not supply actual days or a claimed
 amount. Addresses that exceed motor-form boxes still require shortening before
 export.
+
+The editable my:Optima Secure and SBI `7_Claim_Form` templates also use
+section-aware mappings. Patient, primary insured, driver, bank, witness and
+related-person fields are kept separate. Health policy schedules expose the
+insured members as patient choices; the selected patient's medical documents
+supply dates, hospital details, expense categories and itemised bill rows.
+If the bills identify one patient, the review starts with that patient. When bills
+identify different patients, choose a patient at the top of the review or by voice.
+Repeated patient-name fields stay in sync, and source-derived medical values
+refresh without erasing deliberate edits.
+A patient who does not match the uploaded policy remains a visible warning.
+
+Final hospital billing statements support wrapped bill issuers, separate
+hospitalisation/ambulance/pre-/post-hospitalisation expense categories, explicit
+zero amounts, admission/discharge dates and bill-by-bill amounts. Estimates,
+policy premiums, coverage limits and settlement payments are kept distinct.
+Statement totals are checked against itemised bills; a target with too few bill
+rows reports the overflow. Missing bank details and claim declarations remain
+manual. Attachment checklist selections are not inferred from unrelated labels.
+
+Optima Part B also reads the discharge and claim information sheet for matching
+patients. It supplies hospital and doctor details, admission and discharge times,
+diagnosis and procedure codes, and the explicitly stated claimed amount. Hospital
+signatures and seals remain manual.
+
+PDF export preserves editable text, checkbox and radio controls, including
+clearing selections and PDF choice names containing spaces. Printed date boxes
+receive the appropriate six/eight digits while reviewed dates stay readable.
+If a modern policy number exceeds an older template's character boxes, the
+filled copy uses one text area instead of truncating the identifier. Source PDFs
+are never modified; certification and digital signing remain manual.
+
+Upload `Manav pic new.jpg` and `Manav Signature.jpg` in the same supporting-document
+upload area as the PDFs. Their filenames identify the portrait and signature;
+these two uploads bypass OCR. The latest uploaded image of each kind maps
+automatically to the form's photo and insured/applicant signature placeholders.
+No separate photo/signature options are needed. Hospital, employee and institution
+signature/stamp boxes are excluded. Uploaded image bytes remain private in session
+memory and are embedded locally in the exported PDF while other fields stay
+editable. A signature image is an appearance, not a cryptographic digital signature.
 
 ## Run locally
 
@@ -90,11 +134,44 @@ synthetic OCR inference check:
 uv run python scripts/verify_offline_models.py
 ```
 
-Text-only digital PDFs and the fabricated demo work even when OCR weights are absent. PDFs containing images require cached OCR weights, including mixed text/image documents. Typed voice-style commands remain available when Faster-Whisper weights are absent.
+Text-only digital PDFs and the fabricated demo work even when OCR weights are absent. PDFs containing images require cached OCR weights, including mixed text/image documents. Direct form editing and Gemini Live voice do not require Faster-Whisper weights.
 
-## Optional online mode
+## Gemini Live voice
 
-Copy `.env.example` to `.env`, provide a backend-only Gemini key, restart the API, and explicitly switch mode in the interface. The current phase exposes the online service boundary but deliberately keeps the production extraction and mapping pipeline local. A failed online-mode request returns an error without changing the current session or form.
+Set `DOCUVOICE_GEMINI_API_KEY` in `.env` and restart the backend. `GEMINI_API_KEY`
+and `GOOGLE_API_KEY` are also accepted. Voice defaults to `gemini-3.8-live`; override
+it with `DOCUVOICE_GEMINI_LIVE_MODEL`. `DOCUVOICE_GEMINI_MODEL` is a separate setting
+for the older optional text service. No mode toggle is needed.
+
+After uploading a form, tap **Talk to fill**, allow microphone access, and speak
+naturally. The browser streams mono PCM audio through the backend to Gemini,
+plays spoken replies, shows transcripts, and updates the form from tool results.
+The API key stays on the backend. Gemini receives the current field definitions,
+choices and values, including extracted personal details in those fields; uploaded
+files and raw OCR text remain local. End the microphone session with **Stop voice**.
+
+All discovered writable text, textarea, email, date, dropdown, radio and checkbox
+fields are available to voice, including fields without a recognized semantic
+mapping. Gemini uses exact schema keys and the backend enforces read-only flags,
+choices and field-length limits. Dates are saved as `DD/MM/YYYY`. Ambiguous labels,
+names, dates and identifiers need spoken clarification and manual review.
+Voice dates accept `05082026`, `5th August 2026`, `05/08/2026`, and explicit
+`05 day 08 month 2026 year` wording. Compact digits use `DDMMYYYY`; incomplete
+or impossible dates are rejected without changing the saved field.
+Photo and insured/applicant signature placeholders appear as read-only image
+fields and are populated from the named uploads. Other PDF pushbuttons,
+attachment controls and digital-signature operations are not editable through voice.
+
+Voice reads blank optional fields separately from missing required fields and
+refreshes form status before answering. The interface supports direct editing of
+form fields and Gemini Live voice; it has no typed-command input or preset buttons.
+
+Connection failure, missing credentials, quota errors or a response timeout stop
+voice and show a message while preserving local form state. Direct form editing
+and PDF export continue to work. Reconnect explicitly with the voice
+button; conversations are not automatically resumed after disconnecting.
+The local Faster-Whisper transcription endpoint remains available for existing
+API clients; the floating UI microphone uses Gemini Live.
 
 ## Project structure
 

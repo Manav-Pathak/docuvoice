@@ -5,9 +5,12 @@ from collections.abc import Iterable
 from uuid import uuid4
 
 from backend.models import ExtractedField, FieldEvidence, OCRFragment, ProcessedDocument
+from backend.services.billing_extraction import extract_billing
+from backend.services.discharge_extraction import extract_discharge
 from backend.services.field_rules import LABELS, LabelReader, label_pattern
 from backend.services.medical_extraction import extract_medical
 from backend.services.ocr import OCRResult
+from backend.services.policy_extraction import extract_policy
 from backend.services.validation import normalize_digits, normalize_name
 
 PAN_SEARCH = re.compile(r"\b[A-Z]{5}\s*[0-9]{4}\s*[A-Z]\b", re.IGNORECASE)
@@ -38,7 +41,11 @@ class LocalDocumentExtractor:
         text = ocr.text
         upper = text.upper()
         reader = LabelReader(text, ocr.fragments)
-        if "ADMISSION" in upper and re.search(r"DIAGNOSIS|TREATMENT|CLINICAL", upper):
+        if re.search(r"HOSPITAL BILLING STATEMENT|ITEMI[ZS]ED BILLS\s*/\s*RECEIPTS", upper):
+            document_type = "hospital_billing"
+        elif "DISCHARGE SUMMARY AND HOSPITAL CLAIM INFORMATION" in upper:
+            document_type = "hospital_discharge"
+        elif "ADMISSION" in upper and re.search(r"DIAGNOSIS|TREATMENT|CLINICAL", upper):
             document_type = "medical_admission"
         elif "POLICY" in upper and ("INSURANCE" in upper or "INSURED" in upper):
             document_type = "insurance_policy"
@@ -76,6 +83,15 @@ class LocalDocumentExtractor:
                     )
                 ],
             )
+
+        if document_type in {"hospital_billing", "hospital_discharge"}:
+            if document_type == "hospital_billing":
+                extract_billing(reader, add, self._address_components)
+            else:
+                extract_discharge(reader, add)
+            return ProcessedDocument(id=document_id, filename=filename, media_type=media_type,
+                                     document_type=document_type, extraction_method=ocr.method,
+                                     raw_text=text, fragments=ocr.fragments, fields=fields)
 
         if match := PAN_SEARCH.search(text):
             add("pan_number", match.group(0), re.sub(r"\s", "", match.group(0)).upper())
@@ -122,6 +138,9 @@ class LocalDocumentExtractor:
                 address = LabelReader("", nearby).address(LABELS["address"])
                 if address:
                     break
+        if address and document_type == "aadhaar":
+            # PaddleOCR can read the vertical print date as Paaa or Paaaa.
+            address = re.sub(r"(?<![^\s,])pa{3,4}(?=$|[\s,]),?\s*", "", address, flags=re.IGNORECASE).strip()
         pincode = self._extract_pincode(address or "")
         if pincode:
             add("pincode", pincode, normalize_digits(pincode))
@@ -156,6 +175,11 @@ class LocalDocumentExtractor:
             add("driver_date_of_birth", fields["date_of_birth"].value, fields["date_of_birth"].normalized_value)
         if document_type == "medical_admission":
             extract_medical(reader, add, self._address_components)
+            for source, target in (("gender", "patient_gender"), ("address", "patient_address")):
+                if source in fields:
+                    add(target, fields[source].value, fields[source].normalized_value)
+        if document_type == "insurance_policy":
+            extract_policy(reader, fields, add)
 
         return ProcessedDocument(
             id=document_id,

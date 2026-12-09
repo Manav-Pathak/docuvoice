@@ -10,6 +10,7 @@ from backend.models import (
     FormSchema,
     FormState,
     OperatingMode,
+    ProcessedDocument,
     SessionState,
     UploadedFormTemplate,
     utc_now,
@@ -23,6 +24,12 @@ class StoredFormTemplate:
     schema: FormSchema
 
 
+@dataclass(frozen=True)
+class StoredImageAsset:
+    document: ProcessedDocument
+    content: bytes
+
+
 class SessionStore:
     """Thread-safe application-owned state for the local demo.
 
@@ -33,6 +40,7 @@ class SessionStore:
     def __init__(self) -> None:
         self._sessions: dict[str, SessionState] = {}
         self._form_templates: dict[str, StoredFormTemplate] = {}
+        self._image_assets: dict[str, dict[str, StoredImageAsset]] = {}
         self._lock = RLock()
 
     def create(self, mode: OperatingMode = OperatingMode.OFFLINE) -> SessionState:
@@ -48,14 +56,26 @@ class SessionStore:
                 raise HTTPException(status_code=404, detail="Session not found")
             return session.model_copy(deep=True)
 
-    def mutate(self, session_id: str, callback) -> SessionState:
+    def mutate(self, session_id: str, callback, image_asset: StoredImageAsset | None = None) -> SessionState:
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
                 raise HTTPException(status_code=404, detail="Session not found")
             callback(session)
+            if image_asset:
+                assets = self._image_assets.setdefault(session_id, {})
+                for document_id in list(assets):
+                    if assets[document_id].document.document_type == image_asset.document.document_type:
+                        del assets[document_id]
+                assets[image_asset.document.id] = image_asset
             session.updated_at = utc_now()
             return session.model_copy(deep=True)
+
+    def get_image_assets(self, session_id: str) -> dict[str, bytes]:
+        with self._lock:
+            if session_id not in self._sessions:
+                raise HTTPException(status_code=404, detail="Session not found")
+            return {key: asset.content for key, asset in self._image_assets.get(session_id, {}).items()}
 
     def attach_form_template(
         self,

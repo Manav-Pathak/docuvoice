@@ -81,6 +81,18 @@ Printed Date: 23/01/2023
     assert "date_of_birth" not in document.fields
 
 
+def test_aadhaar_address_removes_misread_print_date():
+    for stray_word in ("Paaa", "Paaaa"):
+        document = extract(f"""AADHAAR
+Address: 21 Lotus Residency, Gokhale Road,
+{stray_word} Dahanukar Wadi, Kandivali West,
+Mumbai, Maharashtra, 400056""")
+        assert document.fields["address"].value == (
+            "21 Lotus Residency, Gokhale Road, Dahanukar Wadi, Kandivali West, Mumbai, Maharashtra, 400056"
+        )
+        assert document.fields["pincode"].value == "400056"
+
+
 def test_missing_vehicle_value_does_not_steal_next_field_or_other_region():
     fragments = [fragment("Insurance Policy", 0, 0), fragment("Engine No.", 0, 20),
                  fragment("Chassis No.", 0, 40), fragment("CHS123456789", 240, 40),

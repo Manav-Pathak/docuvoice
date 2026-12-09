@@ -2,16 +2,39 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 
 from rapidfuzz.fuzz import ratio, token_sort_ratio
 
 from backend.models import Severity, ValidationIssue
+from backend.services.address_lines import address_line_fits
+
 
 PAN_PATTERN = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
 
 
 def normalize_name(value: str) -> str:
     return " ".join(re.sub(r"[^A-Z ]", " ", value.upper()).split())
+
+
+def matching_policy_member(patient: str, names: list[str]) -> str | None:
+    """Allow an omitted middle name when it identifies one policy member."""
+    def tokens(value):
+        return normalize_name(re.sub(r"^(?:mr|mrs|ms|dr)\.?\s+", "", value, flags=re.IGNORECASE)).split()
+
+    target = tokens(patient)
+    exact = [name for name in names if tokens(name) == target]
+    if exact:
+        return exact[0]
+    if len(target) < 2:
+        return None
+    compatible = {}
+    for name in names:
+        parts = tokens(name)
+        if (len(parts) >= 2 and min(len(parts), len(target)) == 2
+                and parts[0] == target[0] and parts[-1] == target[-1]):
+            compatible[tuple(parts)] = name
+    return next(iter(compatible.values())) if len(compatible) == 1 else None
 
 
 def normalize_digits(value: str) -> str:
@@ -86,6 +109,15 @@ def validate_form(schema, form, documents) -> list[ValidationIssue]:
 
     for key, definition in definitions.items():
         value = form.fields.get(key)
+        if value and definition.address_line_layout and not address_line_fits(value.value, definition.address_line_layout):
+            issues.append(
+                ValidationIssue(
+                    code="address_overflow",
+                    message=f"{definition.label} exceeds the available space. Shorten the address before exporting.",
+                    severity=Severity.ERROR,
+                    field=key,
+                )
+            )
         if definition.required and (value is None or not value.value.strip()):
             issues.append(
                 ValidationIssue(
@@ -131,7 +163,12 @@ def validate_form(schema, form, documents) -> list[ValidationIssue]:
 
     names: list[tuple[str, str]] = []
     motor_roles = any(field.semantic_key == "driver_full_name" for field in schema.fields)
+    health_form = any(field.semantic_key == "health_policy_number" for field in schema.fields)
     for document in documents:
+        if health_form:
+            # Policyholder, patient and identity-card holder can be distinct.
+            # Their roles are checked below rather than comparing every name.
+            continue
         if motor_roles and document.document_type == "insurance_policy":
             # The policyholder and the licensed driver may be different people.
             continue
@@ -185,4 +222,35 @@ def validate_form(schema, form, documents) -> list[ValidationIssue]:
                     related_documents=[filename for filename, _ in values],
                 )
             )
+    patient_fields = fields_for("patient_full_name")
+    if patient_fields:
+        definition, patient = patient_fields[0]
+        if patient and not patient.value and len(patient.options) > 1:
+            issues.append(ValidationIssue(code="select_patient", field=definition.key, severity=Severity.WARNING,
+                message="Choose the patient first. Medical dates, hospital and bill rows will then use that person's documents."))
+        if patient and patient.value:
+            def person(value):
+                return re.sub(r"[^a-z0-9]", "", value.lower())
+            members = [field.normalized_value for document in documents for key, field in document.fields.items()
+                       if re.fullmatch(r"insured_member_\d+_full_name", key)]
+            if members and not matching_policy_member(patient.value, members):
+                issues.append(ValidationIssue(code="patient_policy_mismatch", field=definition.key, severity=Severity.WARNING,
+                    message="The selected patient does not match an insured member in the health policy. Verify the policy and patient before using this claim."))
+            capacity = max((int(match[1]) for field in schema.fields
+                            if (match := re.fullmatch(r"bill_(\d+)_number", field.semantic_key or ""))), default=0)
+            for document in documents:
+                source_patient = document.fields.get("patient_full_name")
+                if document.document_type != "hospital_billing" or not source_patient or person(source_patient.normalized_value) != person(patient.value):
+                    continue
+                amounts = [field.normalized_value for key, field in document.fields.items() if re.fullmatch(r"bill_\d+_amount", key)]
+                total = document.fields.get("total_medical_expenses")
+                try:
+                    if total and amounts and sum(Decimal(amount) for amount in amounts) != Decimal(total.normalized_value):
+                        issues.append(ValidationIssue(code="bill_total_mismatch", severity=Severity.WARNING,
+                            message="The itemised bill amounts do not equal the statement total. Review the source statement.", related_documents=[document.filename]))
+                except InvalidOperation:
+                    pass
+                if capacity and len(amounts) > capacity:
+                    issues.append(ValidationIssue(code="bill_table_overflow", severity=Severity.WARNING,
+                        message=f"The statement has {len(amounts)} bills but the target has {capacity} rows. Include the remaining bills separately.", related_documents=[document.filename]))
     return issues

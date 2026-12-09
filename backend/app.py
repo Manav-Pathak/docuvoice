@@ -28,14 +28,22 @@ from backend.models import (
     VoiceCommandRequest,
     VoiceCommandResult,
 )
+from backend.services.address_lines import address_groups, apply_address_lines
 from backend.services.extraction import LocalDocumentExtractor
+from backend.services.form_semantics import (
+    CORRESPONDENCE_PREFIX,
+    CORRESPONDENCE_SAME_AS,
+    KYC_AADHAAR_NUMBER,
+)
 from backend.services.forms import FormSchemaService
+from backend.services.image_assets import image_upload_kind, process_image_upload
+from backend.services.live import FormLiveTools, relay_live
 from backend.services.ocr import LocalOCRService, OCRResult, OCRUnavailableError
 from backend.services.online import OptionalGeminiService
 from backend.services.pdf import AcroFormError, PDFGenerationService
 from backend.services.validation import validate_form
 from backend.services.voice import FasterWhisperService, LocalIntentParser
-from backend.state import session_store
+from backend.state import StoredImageAsset, session_store
 
 settings = get_settings()
 ocr_service = LocalOCRService(settings.paddle_model_dir)
@@ -76,6 +84,8 @@ def health() -> HealthResponse:
             "state": "local_memory",
             "document_ai": "local_rules",
             "pdf": "PyMuPDF",
+            "live_voice_configured": bool(settings.gemini_api_key),
+            "live_voice_model": settings.gemini_live_model,
         },
     )
 
@@ -119,25 +129,30 @@ async def upload_document(
             status_code=413, detail="File exceeds the local upload limit."
         )
     try:
-        ocr = ocr_service.extract(content, file.filename or "document", media_type)
-        document = document_extractor.process(
-            ocr, file.filename or "document", media_type
-        )
+        image_kind = image_upload_kind(file.filename or "")
+        if image_kind:
+            document = process_image_upload(content, file.filename, media_type, image_kind)
+        else:
+            ocr = ocr_service.extract(content, file.filename or "document", media_type)
+            document = document_extractor.process(ocr, file.filename or "document", media_type)
     except OCRUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     def add_document(state):
+        if image_kind:
+            state.documents = [item for item in state.documents if item.document_type != image_kind]
         state.documents.append(document)
         if state.form:
             schema = schema_for_session(state)
-            state.form = form_service.populate(schema, state.documents)
+            state.form = form_service.populate(schema, state.documents, existing=state.form)
             state.form.validation_issues = validate_form(
                 schema, state.form, state.documents
             )
 
-    return session_store.mutate(session_id, add_document)
+    return session_store.mutate(session_id, add_document,
+        image_asset=StoredImageAsset(document=document, content=content) if image_kind else None)
 
 
 @app.post("/api/sessions/{session_id}/demo", response_model=SessionState)
@@ -240,6 +255,8 @@ def update_field(
             raise HTTPException(status_code=404, detail="Form field not found")
         field = state.form.fields[field_key]
         field.value = request.value.strip()
+        field.user_edited = True
+        field.mapping_note = None
         field.source = (
             "user" if field.value else ("conflict" if len(field.options) > 1 else "empty")
         )
@@ -259,6 +276,33 @@ def update_field(
         )
         field.confidence = selected_evidence.ocr_score if selected_evidence else None
         schema = schema_for_session(state)
+        definition = next((item for item in schema.fields if item.key == field_key), None)
+        group = next(
+            (group for group in address_groups(schema.fields) if any(item.key == field_key for item in group)),
+            None,
+        )
+        if group:
+            fields = state.form.fields
+            if first := fields.get(group[0].key):
+                first.selected_option_value = None
+            if field_key == group[0].key and (
+                selected_option or not any(fields[item.key].value for item in group[1:] if item.key in fields)
+            ):
+                apply_address_lines(fields, group, selected=selected_option is not None)
+        if definition and definition.semantic_key == KYC_AADHAAR_NUMBER:
+            form_service.sync_kyc_aadhaar(schema, state.form.fields)
+        if field.value and field_key.startswith(CORRESPONDENCE_PREFIX) and "_details_" not in field_key:
+            same_as_definition = next((item for item in schema.fields if item.semantic_key == CORRESPONDENCE_SAME_AS), None)
+            if same_as_definition:
+                same_as = state.form.fields[same_as_definition.key]
+                same_as.value = ""
+                same_as.source = "empty"
+                same_as.user_edited = True
+        if definition and definition.semantic_key == "patient_full_name":
+            for peer in schema.fields:
+                if peer.semantic_key == "patient_full_name" and peer.key != field_key:
+                    state.form.fields[peer.key] = field.model_copy(deep=True)
+            state.form = form_service.populate(schema, state.documents, existing=state.form)
         state.form.validation_issues = validate_form(
             schema, state.form, state.documents
         )
@@ -382,12 +426,14 @@ def export_pdf(session_id: str) -> Response:
     template = session_store.get_form_template(session_id)
     try:
         content = (
-            pdf_service.fill_acroform(template.content, schema, session.form)
+            pdf_service.fill_acroform(template.content, schema, session.form,
+                                     image_assets=session_store.get_image_assets(session_id))
             if template
             else pdf_service.generate(schema, session.form)
         )
     except AcroFormError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        detail = {"message": str(exc), "field_key": exc.field_key} if exc.field_key else str(exc)
+        raise HTTPException(status_code=422, detail=detail) from exc
     download_name = "docuvoice-completed-form.pdf"
     if template:
         safe_stem = "".join(
@@ -403,6 +449,30 @@ def export_pdf(session_id: str) -> Response:
             "Content-Disposition": f'inline; filename="{download_name}"'
         },
     )
+
+
+@app.websocket("/ws/sessions/{session_id}/live")
+async def live_voice_socket(websocket: WebSocket, session_id: str):
+    origin = websocket.headers.get("origin")
+    if origin and origin not in settings.allowed_origins:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    try:
+        schema_for_session(session_store.get(session_id))
+        if not settings.gemini_api_key:
+            raise HTTPException(status_code=503, detail="Gemini voice is not configured. You can still type directly into the form fields.")
+    except HTTPException as exc:
+        await websocket.send_json({"type": "error", "message": exc.detail})
+        await websocket.close(code=1008)
+        return
+    tools = FormLiveTools(
+        get_state=lambda: session_store.get(session_id),
+        get_schema=schema_for_session,
+        save_field=lambda key, value: update_field(session_id, key, UpdateFieldRequest(value=value)),
+        validate=lambda: validate_session(session_id),
+    )
+    await relay_live(websocket, settings.gemini_api_key, settings.gemini_live_model, tools)
 
 
 @app.websocket("/ws/sessions/{session_id}")
